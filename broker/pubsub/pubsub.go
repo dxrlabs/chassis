@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"maps"
 	"sync"
 	"time"
 
@@ -17,13 +18,22 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-const drainTimeout = 10 * time.Second
+const (
+	drainTimeout            = 10 * time.Second
+	defaultAckDeadline      = 20 * time.Second
+	minAckDeadlineSeconds   = 10
+	maxAckDeadlineSeconds   = 600
+	defaultSubscribeTimeout = 15 * time.Second
+)
 
 // Option customizes the Pub/Sub client.
 type Option func(*options)
 
 type options struct {
-	group string
+	group            string
+	ackDeadline      time.Duration
+	subscribeTimeout time.Duration
+	autoCreateTopic  bool
 }
 
 // WithGroup sets the subscription name prefix (default "chassis").
@@ -31,23 +41,48 @@ func WithGroup(group string) Option {
 	return func(o *options) { o.group = group }
 }
 
+// WithAckDeadline sets the subscription ack deadline (clamped to 10s..600s, default 20s).
+func WithAckDeadline(d time.Duration) Option {
+	return func(o *options) { o.ackDeadline = d }
+}
+
+// WithSubscribeTimeout sets the timeout for creating/verifying subscriptions (default 15s).
+func WithSubscribeTimeout(d time.Duration) Option {
+	return func(o *options) { o.subscribeTimeout = d }
+}
+
+// WithAutoCreateTopic automatically ensures topics exist before publishing or subscribing.
+// Useful for local development and the Pub/Sub emulator; defaults to false for strict prod.
+func WithAutoCreateTopic(enable bool) Option {
+	return func(o *options) { o.autoCreateTopic = enable }
+}
+
+type publisherKey struct {
+	subject string
+	ordered bool
+}
+
 // Client is a GCP Pub/Sub-backed Publisher and Subscriber.
 type Client struct {
-	client  *gcppubsub.Client
-	log     *slog.Logger
-	group   string
-	project string
+	client           *gcppubsub.Client
+	log              *slog.Logger
+	group            string
+	project          string
+	ackDeadlineSec   int32
+	subscribeTimeout time.Duration
+	autoCreateTopic  bool
 
-	mu         sync.Mutex
-	publishers map[string]*gcppubsub.Publisher
-	cancels    []context.CancelFunc
-	wg         sync.WaitGroup
+	mu            sync.Mutex
+	publishers    map[publisherKey]*gcppubsub.Publisher
+	ensuredTopics map[string]bool
+	cancels       []context.CancelFunc
+	wg            sync.WaitGroup
 }
 
 var _ broker.Bus = (*Client)(nil)
 
 // New creates a Pub/Sub client for projectID.
-// Credentials follow Application Default Credentials.
+// Credentials follow Application Default Credentials (or PUBSUB_EMULATOR_HOST).
 func New(ctx context.Context, projectID string, log *slog.Logger, opts ...Option) (*Client, func(), error) {
 	if projectID == "" {
 		return nil, nil, fmt.Errorf("pubsub: projectID is required")
@@ -57,10 +92,19 @@ func New(ctx context.Context, projectID string, log *slog.Logger, opts ...Option
 	}
 	log = log.With("component", "broker/pubsub")
 
-	cfg := options{group: "chassis"}
+	cfg := options{
+		group:            "chassis",
+		ackDeadline:      defaultAckDeadline,
+		subscribeTimeout: defaultSubscribeTimeout,
+	}
 	for _, opt := range opts {
 		opt(&cfg)
 	}
+	if cfg.subscribeTimeout <= 0 {
+		cfg.subscribeTimeout = defaultSubscribeTimeout
+	}
+
+	ackSec := clampAckDeadlineSeconds(cfg.ackDeadline)
 
 	client, err := gcppubsub.NewClient(ctx, projectID)
 	if err != nil {
@@ -68,49 +112,138 @@ func New(ctx context.Context, projectID string, log *slog.Logger, opts ...Option
 	}
 
 	c := &Client{
-		client:     client,
-		log:        log,
-		group:      cfg.group,
-		project:    projectID,
-		publishers: make(map[string]*gcppubsub.Publisher),
+		client:           client,
+		log:              log,
+		group:            cfg.group,
+		project:          projectID,
+		ackDeadlineSec:   ackSec,
+		subscribeTimeout: cfg.subscribeTimeout,
+		autoCreateTopic:  cfg.autoCreateTopic,
+		publishers:       make(map[publisherKey]*gcppubsub.Publisher),
+		ensuredTopics:    make(map[string]bool),
 	}
 	cleanup := func() { c.drainAndClose() }
 	log.Info("ready", "project", projectID, "group", cfg.group)
 	return c, cleanup, nil
 }
 
-// Publish publishes payload to topic ID = subject (topic must already exist).
-func (c *Client) Publish(ctx context.Context, subject string, payload []byte) error {
-	pub := c.publisher(subject)
-	result := pub.Publish(ctx, &gcppubsub.Message{Data: payload})
+func clampAckDeadlineSeconds(d time.Duration) int32 {
+	sec := int(d / time.Second)
+	if sec < minAckDeadlineSeconds {
+		return minAckDeadlineSeconds
+	}
+	if sec > maxAckDeadlineSeconds {
+		return maxAckDeadlineSeconds
+	}
+	return int32(sec)
+}
+
+// EnsureTopic verifies topicID exists in projectID, creating it if missing.
+func (c *Client) EnsureTopic(ctx context.Context, topicID string) error {
+	if topicID == "" {
+		return fmt.Errorf("pubsub: topicID is required")
+	}
+
+	c.mu.Lock()
+	already := c.ensuredTopics[topicID]
+	c.mu.Unlock()
+	if already {
+		return nil
+	}
+
+	topicName := fmt.Sprintf("projects/%s/topics/%s", c.project, topicID)
+	_, err := c.client.TopicAdminClient.GetTopic(ctx, &pubsubpb.GetTopicRequest{
+		Topic: topicName,
+	})
+	if err != nil {
+		if status.Code(err) != codes.NotFound {
+			return fmt.Errorf("pubsub: get topic %s: %w", topicID, err)
+		}
+		_, err = c.client.TopicAdminClient.CreateTopic(ctx, &pubsubpb.Topic{
+			Name: topicName,
+		})
+		if err != nil && status.Code(err) != codes.AlreadyExists {
+			return fmt.Errorf("pubsub: create topic %s: %w", topicID, err)
+		}
+		c.log.Info("created topic", "topic", topicID)
+	}
+
+	c.mu.Lock()
+	c.ensuredTopics[topicID] = true
+	c.mu.Unlock()
+	return nil
+}
+
+// Publish publishes a message with optional attributes and ordering key.
+func (c *Client) Publish(ctx context.Context, msg broker.Message) error {
+	if msg.Subject == "" {
+		return fmt.Errorf("pubsub: subject is required")
+	}
+	if c.autoCreateTopic {
+		if err := c.EnsureTopic(ctx, msg.Subject); err != nil {
+			return err
+		}
+	}
+
+	ordered := msg.OrderingKey != ""
+	pub := c.publisher(msg.Subject, ordered)
+
+	pbMsg := &gcppubsub.Message{
+		Data:        msg.Payload,
+		OrderingKey: msg.OrderingKey,
+	}
+	if len(msg.Attributes) > 0 {
+		pbMsg.Attributes = maps.Clone(msg.Attributes)
+	}
+
+	result := pub.Publish(ctx, pbMsg)
 	if _, err := result.Get(ctx); err != nil {
-		return fmt.Errorf("pubsub: publish %s: %w", subject, err)
+		if ordered {
+			pub.ResumePublish(msg.OrderingKey)
+		}
+		return fmt.Errorf("pubsub: publish %s: %w", msg.Subject, err)
 	}
 	return nil
 }
 
-func (c *Client) publisher(subject string) *gcppubsub.Publisher {
+func (c *Client) publisher(subject string, ordered bool) *gcppubsub.Publisher {
+	key := publisherKey{subject: subject, ordered: ordered}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if p, ok := c.publishers[subject]; ok {
+	if p, ok := c.publishers[key]; ok {
 		return p
 	}
 	p := c.client.Publisher(subject)
-	c.publishers[subject] = p
+	if ordered {
+		p.EnableMessageOrdering = true
+	}
+	c.publishers[key] = p
 	return p
 }
 
 // Subscribe receives messages from topic = subject via a durable subscription.
 func (c *Client) Subscribe(subject string, handler broker.Handler) error {
+	if subject == "" {
+		return fmt.Errorf("pubsub: subject is required")
+	}
 	if handler == nil {
 		return fmt.Errorf("pubsub: handler is required")
+	}
+
+	adminCtx, adminCancel := context.WithTimeout(context.Background(), c.subscribeTimeout)
+	defer adminCancel()
+
+	if c.autoCreateTopic {
+		if err := c.EnsureTopic(adminCtx, subject); err != nil {
+			return err
+		}
 	}
 
 	subID := c.group + "-" + subject
 	subName := fmt.Sprintf("projects/%s/subscriptions/%s", c.project, subID)
 	topicName := fmt.Sprintf("projects/%s/topics/%s", c.project, subject)
 
-	if err := c.ensureSubscription(context.Background(), subName, topicName); err != nil {
+	if err := c.ensureSubscription(adminCtx, subName, topicName); err != nil {
 		return err
 	}
 
@@ -154,7 +287,7 @@ func (c *Client) ensureSubscription(ctx context.Context, subName, topicName stri
 	_, err = c.client.SubscriptionAdminClient.CreateSubscription(ctx, &pubsubpb.Subscription{
 		Name:               subName,
 		Topic:              topicName,
-		AckDeadlineSeconds: 20,
+		AckDeadlineSeconds: c.ackDeadlineSec,
 	})
 	if err != nil {
 		if status.Code(err) == codes.AlreadyExists {

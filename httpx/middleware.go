@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -97,24 +98,39 @@ func originAllowed(origin string, allowed []string) bool {
 }
 
 // Timeout cancels the request context after d and responds with JSON 503 on timeout.
+// Concurrent writes between the handler and timeout path are synchronized.
 func Timeout(d time.Duration) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			ctx, cancel := context.WithTimeout(r.Context(), d)
 			defer cancel()
 
-			tw := &timeoutWriter{ResponseWriter: w}
+			tw := &timeoutWriter{
+				w:      w,
+				header: make(http.Header),
+			}
 			done := make(chan struct{})
+			panicCh := make(chan any, 1)
 			go func() {
+				defer func() {
+					if rec := recover(); rec != nil {
+						panicCh <- rec
+					}
+					close(done)
+				}()
 				next.ServeHTTP(tw, r.WithContext(ctx))
-				close(done)
 			}()
 
 			select {
 			case <-done:
+				select {
+				case p := <-panicCh:
+					panic(p)
+				default:
+				}
 			case <-ctx.Done():
-				if ctx.Err() == context.DeadlineExceeded && !tw.wrote {
-					WriteJSON(w, http.StatusServiceUnavailable, ErrorResponse{Error: "request timeout"})
+				if ctx.Err() == context.DeadlineExceeded {
+					tw.writeTimeout()
 				}
 				<-done
 			}
@@ -123,16 +139,48 @@ func Timeout(d time.Duration) func(http.Handler) http.Handler {
 }
 
 type timeoutWriter struct {
-	http.ResponseWriter
-	wrote bool
+	mu       sync.Mutex
+	w        http.ResponseWriter
+	header   http.Header
+	wrote    bool
+	timedOut bool
 }
 
-func (w *timeoutWriter) WriteHeader(code int) {
-	w.wrote = true
-	w.ResponseWriter.WriteHeader(code)
+func (tw *timeoutWriter) Header() http.Header {
+	tw.mu.Lock()
+	defer tw.mu.Unlock()
+	if tw.timedOut {
+		return tw.header
+	}
+	return tw.w.Header()
 }
 
-func (w *timeoutWriter) Write(b []byte) (int, error) {
-	w.wrote = true
-	return w.ResponseWriter.Write(b)
+func (tw *timeoutWriter) WriteHeader(code int) {
+	tw.mu.Lock()
+	defer tw.mu.Unlock()
+	if tw.timedOut || tw.wrote {
+		return
+	}
+	tw.wrote = true
+	tw.w.WriteHeader(code)
+}
+
+func (tw *timeoutWriter) Write(b []byte) (int, error) {
+	tw.mu.Lock()
+	defer tw.mu.Unlock()
+	if tw.timedOut {
+		return 0, http.ErrHandlerTimeout
+	}
+	tw.wrote = true
+	return tw.w.Write(b)
+}
+
+func (tw *timeoutWriter) writeTimeout() {
+	tw.mu.Lock()
+	defer tw.mu.Unlock()
+	if tw.wrote || tw.timedOut {
+		return
+	}
+	tw.timedOut = true
+	WriteJSON(tw.w, http.StatusServiceUnavailable, ErrorResponse{Error: "request timeout"})
 }

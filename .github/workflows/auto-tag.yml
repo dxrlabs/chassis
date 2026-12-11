@@ -1,0 +1,77 @@
+name: auto-tag
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: auto-tag-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Auto-tag changed Go modules
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          new_tags=()
+
+          # Discover all publishable Go modules (exclude examples/*).
+          while IFS= read -r gomod; do
+            mod="${gomod#./}"
+            mod="${mod%/go.mod}"
+
+            latest=$(git tag --list "${mod}/v*" --sort=-v:refname | head -n 1 || true)
+
+            if [[ -z "${latest}" ]]; then
+              next_ver="v0.1.0"
+            else
+              # Skip if nothing in this module changed since its last tag.
+              if git diff --quiet "${latest}..HEAD" -- "${mod}/"; then
+                continue
+              fi
+
+              ver="${latest#${mod}/v}"
+              IFS='.' read -r major minor patch <<< "${ver}"
+
+              # FEAT: / feat: bumps minor; everything else bumps patch.
+              if git log "${latest}..HEAD" --format=%s -- "${mod}/" | grep -qE '^(FEAT|feat)(\([^)]+\))?!?:'; then
+                minor=$((minor + 1))
+                patch=0
+              else
+                patch=$((patch + 1))
+              fi
+              next_ver="v${major}.${minor}.${patch}"
+            fi
+
+            tag="${mod}/${next_ver}"
+            echo "Tagging ${tag}"
+            git tag -a "${tag}" -m "Release ${tag}"
+            new_tags+=("${tag}")
+          done < <(find . -name go.mod -not -path './examples/*' -not -path './.git/*' | sort)
+
+          if [[ ${#new_tags[@]} -eq 0 ]]; then
+            echo "No module changes to tag."
+            exit 0
+          fi
+
+          git push origin "${new_tags[@]}"
+
+          for tag in "${new_tags[@]}"; do
+            gh release create "${tag}" --title "${tag}" --generate-notes
+          done

@@ -21,7 +21,8 @@ Modular, production-ready Go infrastructure for HTTP services. Each package is a
 | `redis` | `github.com/dxrlabs/chassis/redis` | go-redis (cache alongside a DB) |
 | `migrate` | `github.com/dxrlabs/chassis/migrate` | goose + raw SQL (postgres/mysql/sqlite) |
 | `migrate/spanner` | `github.com/dxrlabs/chassis/migrate/spanner` | Spanner Admin DDL |
-| `outbox` | `github.com/dxrlabs/chassis/outbox` | Transactional outbox + inbox idempotency |
+| `outbox` | `github.com/dxrlabs/chassis/outbox` | Transactional outbox + inbox idempotency (SQL) |
+| `outbox/spanner` | `github.com/dxrlabs/chassis/outbox/spanner` | Transactional outbox + inbox idempotency (Cloud Spanner) |
 | `broker` | `github.com/dxrlabs/chassis/broker` | `Bus` contracts |
 | `broker/nats` | `…/broker/nats` | NATS driver |
 | `broker/rabbitmq` | `…/broker/rabbitmq` | RabbitMQ driver |

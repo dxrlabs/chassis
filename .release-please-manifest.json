@@ -14,6 +14,7 @@
   "migrate": "0.1.0",
   "migrate/spanner": "0.1.0",
   "outbox": "0.1.0",
+  "outbox/spanner": "0.1.0",
   "redis": "0.1.0",
   "server": "0.1.0",
   "telemetry": "0.1.0",

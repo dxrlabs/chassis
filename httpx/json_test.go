@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dxrlabs/chassis/httpx"
 )
@@ -70,7 +71,9 @@ func TestWriteJSON_and_WriteError(t *testing.T) {
 		{httpx.ErrNotFound, http.StatusNotFound},
 		{httpx.ErrBadRequest, http.StatusBadRequest},
 		{httpx.ErrUnauthorized, http.StatusUnauthorized},
+		{httpx.ErrForbidden, http.StatusForbidden},
 		{httpx.ErrConflict, http.StatusConflict},
+		{&httpx.AppError{Status: http.StatusConflict, Code: "REQUEST_CONFLICT", Message: "conflict"}, http.StatusConflict},
 		{&httpx.AppError{Status: http.StatusTeapot, Message: "short"}, http.StatusTeapot},
 		{errors.New("boom"), http.StatusInternalServerError},
 	}
@@ -101,5 +104,23 @@ func TestRequestID_middleware(t *testing.T) {
 	}
 	if rec.Header().Get("X-Request-ID") != "abc-123" {
 		t.Fatalf("response header = %q", rec.Header().Get("X-Request-ID"))
+	}
+}
+
+func TestTimeout_raceFree(t *testing.T) {
+	t.Parallel()
+
+	h := httpx.Timeout(20 * time.Millisecond)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		time.Sleep(60 * time.Millisecond)
+		// Intentionally attempt a late write after timeout to prove no race or panic.
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"late":true}`))
+	}))
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/slow", nil)
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503", rec.Code)
 	}
 }

@@ -92,6 +92,26 @@ func TestRunner_Every_rejectsBadInterval(t *testing.T) {
 	}
 }
 
+func TestRunner_Go_recoversPanicAndIgnoresAfterStop(t *testing.T) {
+	t.Parallel()
+	log := slog.New(slog.NewTextHandler(ioDiscard{}, nil))
+	r, cleanup, err := worker.New(log, worker.WithShutdownTimeout(time.Second))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	r.Go(func(context.Context) error {
+		panic("boom")
+	})
+	cleanup()
+
+	// Calling Go or Every after cleanup must not race or panic.
+	r.Go(func(context.Context) error { return nil })
+	if err := r.Every(time.Millisecond, "late", func(context.Context) error { return nil }); err == nil {
+		t.Fatal("expected error calling Every after cleanup")
+	}
+}
+
 type ioDiscard struct{}
 
 func (ioDiscard) Write(p []byte) (int, error) { return len(p), nil }

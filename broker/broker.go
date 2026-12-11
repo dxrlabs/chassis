@@ -10,9 +10,17 @@ import "context"
 // driver documents stronger guarantees via its options.
 type Handler func(ctx context.Context, subject string, payload []byte) error
 
-// Publisher publishes opaque payloads to a subject (topic / routing key).
+// Message carries a payload plus optional driver-portable metadata.
+type Message struct {
+	Subject     string
+	Payload     []byte
+	Attributes  map[string]string
+	OrderingKey string
+}
+
+// Publisher publishes a Message to a subject (topic / routing key).
 type Publisher interface {
-	Publish(ctx context.Context, subject string, payload []byte) error
+	Publish(ctx context.Context, msg Message) error
 }
 
 // Subscriber registers handlers for subjects.

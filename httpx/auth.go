@@ -2,6 +2,7 @@ package httpx
 
 import (
 	"context"
+	"crypto/subtle"
 	"net/http"
 	"strings"
 )
@@ -47,10 +48,12 @@ func BearerAuth(validate TokenValidator) func(http.Handler) http.Handler {
 	}
 }
 
-// StaticBearer accepts a single shared secret token (dev / service-to-service).
+// StaticBearer accepts a single shared secret token (dev / service-to-service)
+// using constant-time comparison.
 func StaticBearer(secret string) TokenValidator {
+	secretBytes := []byte(secret)
 	return func(_ context.Context, token string) (any, error) {
-		if secret == "" || token != secret {
+		if len(secretBytes) == 0 || subtle.ConstantTimeCompare([]byte(token), secretBytes) != 1 {
 			return nil, ErrUnauthorized
 		}
 		return map[string]string{"sub": "static"}, nil

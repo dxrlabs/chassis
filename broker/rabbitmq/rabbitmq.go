@@ -85,18 +85,26 @@ func New(ctx context.Context, url string, log *slog.Logger, opts ...Option) (*Cl
 	return c, cleanup, nil
 }
 
-// Publish publishes payload with routing key = subject.
-func (c *Client) Publish(ctx context.Context, subject string, payload []byte) error {
+// Publish publishes msg with routing key = msg.Subject.
+func (c *Client) Publish(ctx context.Context, msg broker.Message) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("rabbitmq: publish: %w", err)
 	}
-	err := c.pub.PublishWithContext(ctx, c.exchange, subject, false, false, amqp.Publishing{
+	pub := amqp.Publishing{
 		ContentType:  "application/octet-stream",
-		Body:         payload,
+		Body:         msg.Payload,
 		DeliveryMode: amqp.Persistent,
-	})
+	}
+	if len(msg.Attributes) > 0 {
+		headers := make(amqp.Table, len(msg.Attributes))
+		for k, v := range msg.Attributes {
+			headers[k] = v
+		}
+		pub.Headers = headers
+	}
+	err := c.pub.PublishWithContext(ctx, c.exchange, msg.Subject, false, false, pub)
 	if err != nil {
-		return fmt.Errorf("rabbitmq: publish %s: %w", subject, err)
+		return fmt.Errorf("rabbitmq: publish %s: %w", msg.Subject, err)
 	}
 	return nil
 }

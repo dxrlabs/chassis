@@ -8,6 +8,7 @@ import (
 	"time"
 
 	gspanner "cloud.google.com/go/spanner"
+	"google.golang.org/api/option"
 )
 
 const (
@@ -23,6 +24,8 @@ type options struct {
 	pingTimeout    time.Duration
 	pingRetries    int
 	pingRetryDelay time.Duration
+	clientConfig   *gspanner.ClientConfig
+	clientOpts     []option.ClientOption
 }
 
 func defaultOptions() options {
@@ -34,6 +37,7 @@ func defaultOptions() options {
 }
 
 // WithPingRetries overrides startup ping attempts (default 5).
+// Passing 0 or a negative value skips the startup ping.
 func WithPingRetries(n int) Option {
 	return func(o *options) { o.pingRetries = n }
 }
@@ -43,8 +47,28 @@ func WithPingTimeout(d time.Duration) Option {
 	return func(o *options) { o.pingTimeout = d }
 }
 
+// WithPingRetryDelay overrides the delay between startup ping attempts (default 1s).
+func WithPingRetryDelay(d time.Duration) Option {
+	return func(o *options) { o.pingRetryDelay = d }
+}
+
+// WithClientConfig supplies a custom Spanner ClientConfig (session pool, roles, etc.).
+func WithClientConfig(cfg gspanner.ClientConfig) Option {
+	return func(o *options) {
+		c := cfg
+		o.clientConfig = &c
+	}
+}
+
+// WithClientOptions appends google.golang.org/api/option.ClientOption values.
+func WithClientOptions(opts ...option.ClientOption) Option {
+	return func(o *options) {
+		o.clientOpts = append(o.clientOpts, opts...)
+	}
+}
+
 // New creates a Spanner client for database (projects/…/instances/…/databases/…).
-// Credentials follow Application Default Credentials.
+// Credentials follow Application Default Credentials (or SPANNER_EMULATOR_HOST).
 func New(ctx context.Context, database string, log *slog.Logger, opts ...Option) (*gspanner.Client, func(), error) {
 	if database == "" {
 		return nil, nil, fmt.Errorf("spanner: database is required")
@@ -59,14 +83,24 @@ func New(ctx context.Context, database string, log *slog.Logger, opts ...Option)
 		opt(&cfg)
 	}
 
-	client, err := gspanner.NewClient(ctx, database)
+	var (
+		client *gspanner.Client
+		err    error
+	)
+	if cfg.clientConfig != nil {
+		client, err = gspanner.NewClientWithConfig(ctx, database, *cfg.clientConfig, cfg.clientOpts...)
+	} else {
+		client, err = gspanner.NewClient(ctx, database, cfg.clientOpts...)
+	}
 	if err != nil {
 		return nil, nil, fmt.Errorf("spanner: client: %w", err)
 	}
 
-	if err := pingWithRetry(ctx, client, log, cfg); err != nil {
-		client.Close()
-		return nil, nil, err
+	if cfg.pingRetries > 0 {
+		if err := pingWithRetry(ctx, client, log, cfg); err != nil {
+			client.Close()
+			return nil, nil, err
+		}
 	}
 
 	log.Info("ready", "database", database)

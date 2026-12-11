@@ -19,6 +19,7 @@
     "migrate": { "component": "migrate" },
     "migrate/spanner": { "component": "migrate/spanner" },
     "outbox": { "component": "outbox" },
+    "outbox/spanner": { "component": "outbox/spanner" },
     "redis": { "component": "redis" },
     "server": { "component": "server" },
     "telemetry": { "component": "telemetry" },

@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -70,6 +71,9 @@ type Server struct {
 	started         atomic.Bool
 	inFlight        atomic.Int64
 	draining        atomic.Bool
+
+	addrMu sync.RWMutex
+	addr   string
 }
 
 type statusBody struct {
@@ -97,7 +101,11 @@ func New(addr string, handler http.Handler, log *slog.Logger, opts ...Option) (*
 		opt(&cfg)
 	}
 
-	s := &Server{log: log, shutdownTimeout: cfg.shutdownTimeout}
+	s := &Server{
+		log:             log,
+		shutdownTimeout: cfg.shutdownTimeout,
+		addr:            addr,
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -159,7 +167,7 @@ func (s *Server) InFlight() int64 { return s.inFlight.Load() }
 
 // Start listens and serves until Shutdown. http.ErrServerClosed is not an error.
 func (s *Server) Start() error {
-	s.log.Info("listening", "addr", s.httpServer.Addr)
+	s.log.Info("listening", "addr", s.Addr())
 	s.started.Store(true)
 	err := s.httpServer.ListenAndServe()
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -170,7 +178,7 @@ func (s *Server) Start() error {
 
 // StartTLS is like Start but serves TLS.
 func (s *Server) StartTLS(certFile, keyFile string) error {
-	s.log.Info("listening tls", "addr", s.httpServer.Addr)
+	s.log.Info("listening tls", "addr", s.Addr())
 	s.started.Store(true)
 	err := s.httpServer.ListenAndServeTLS(certFile, keyFile)
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -180,12 +188,19 @@ func (s *Server) StartTLS(certFile, keyFile string) error {
 }
 
 // Addr returns the configured or bound address.
-func (s *Server) Addr() string { return s.httpServer.Addr }
+func (s *Server) Addr() string {
+	s.addrMu.RLock()
+	defer s.addrMu.RUnlock()
+	return s.addr
+}
 
 // Serve is used by tests to bind a specific listener.
 func (s *Server) Serve(ln net.Listener) error {
-	s.httpServer.Addr = ln.Addr().String()
-	s.log.Info("listening", "addr", s.httpServer.Addr)
+	bound := ln.Addr().String()
+	s.addrMu.Lock()
+	s.addr = bound
+	s.addrMu.Unlock()
+	s.log.Info("listening", "addr", bound)
 	s.started.Store(true)
 	err := s.httpServer.Serve(ln)
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {

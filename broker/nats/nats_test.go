@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dxrlabs/chassis/broker"
 	natshub "github.com/dxrlabs/chassis/broker/nats"
 	natsserver "github.com/nats-io/nats-server/v2/server"
 )
@@ -46,7 +47,7 @@ func TestPublishSubscribeRoundTrip(t *testing.T) {
 		t.Fatalf("Subscribe: %v", err)
 	}
 
-	if err := client.Publish(ctx, "demo.test", []byte("ping")); err != nil {
+	if err := client.Publish(ctx, broker.Message{Subject: "demo.test", Payload: []byte("ping")}); err != nil {
 		t.Fatalf("Publish: %v", err)
 	}
 

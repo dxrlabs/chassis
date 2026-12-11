@@ -64,13 +64,24 @@ func New(ctx context.Context, url string, log *slog.Logger) (*Client, func(), er
 	return c, cleanup, nil
 }
 
-// Publish sends payload to subject.
-func (c *Client) Publish(ctx context.Context, subject string, payload []byte) error {
+// Publish sends msg to msg.Subject.
+func (c *Client) Publish(ctx context.Context, msg broker.Message) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("nats: publish: %w", err)
 	}
-	if err := c.nc.Publish(subject, payload); err != nil {
-		return fmt.Errorf("nats: publish %s: %w", subject, err)
+	if len(msg.Attributes) > 0 {
+		nm := nats.NewMsg(msg.Subject)
+		nm.Data = msg.Payload
+		for k, v := range msg.Attributes {
+			nm.Header.Set(k, v)
+		}
+		if err := c.nc.PublishMsg(nm); err != nil {
+			return fmt.Errorf("nats: publish %s: %w", msg.Subject, err)
+		}
+		return nil
+	}
+	if err := c.nc.Publish(msg.Subject, msg.Payload); err != nil {
+		return fmt.Errorf("nats: publish %s: %w", msg.Subject, err)
 	}
 	return nil
 }

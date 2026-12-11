@@ -79,14 +79,23 @@ func New(ctx context.Context, brokers string, log *slog.Logger, opts ...Option) 
 	return c, cleanup, nil
 }
 
-// Publish writes payload to topic = subject.
-func (c *Client) Publish(ctx context.Context, subject string, payload []byte) error {
-	err := c.writer.WriteMessages(ctx, kafka.Message{
-		Topic: subject,
-		Value: payload,
-	})
-	if err != nil {
-		return fmt.Errorf("kafka: publish %s: %w", subject, err)
+// Publish writes msg to topic = msg.Subject.
+func (c *Client) Publish(ctx context.Context, msg broker.Message) error {
+	km := kafka.Message{
+		Topic: msg.Subject,
+		Value: msg.Payload,
+	}
+	if msg.OrderingKey != "" {
+		km.Key = []byte(msg.OrderingKey)
+	}
+	if len(msg.Attributes) > 0 {
+		km.Headers = make([]kafka.Header, 0, len(msg.Attributes))
+		for k, v := range msg.Attributes {
+			km.Headers = append(km.Headers, kafka.Header{Key: k, Value: []byte(v)})
+		}
+	}
+	if err := c.writer.WriteMessages(ctx, km); err != nil {
+		return fmt.Errorf("kafka: publish %s: %w", msg.Subject, err)
 	}
 	return nil
 }

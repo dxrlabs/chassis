@@ -1,3 +1,5 @@
+github.com/dxrlabs/chassis/broker v0.1.0 h1:K4ITdE4O71FLSwWbQtybQROqHWTnzhx4Pj30xrYBmps=
+github.com/dxrlabs/chassis/broker v0.1.0/go.mod h1:oU9+JH9hZfJdRvY/4QzxA9RXLx2mPI0x1npiVbOCRbM=
 github.com/rabbitmq/amqp091-go v1.17.0 h1:6KmTqrnJq93cGIE3Q3UnXgsqw6NtLu8MNfFoIbfBAIQ=
 github.com/rabbitmq/amqp091-go v1.17.0/go.mod h1:Hy4jKW5kQART1u+JkDTF9YYOQUHXqMuhrgxOEeS7G4o=
 go.uber.org/goleak v1.3.0 h1:2K3zAYmnTNqV73imy9J1T3WC+gmCePx2hEGkimedGto=

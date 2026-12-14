@@ -3,7 +3,7 @@ module github.com/dxrlabs/chassis/outbox
 go 1.26.0
 
 require (
-	github.com/dxrlabs/chassis/broker v0.0.0
+	github.com/dxrlabs/chassis/broker v0.1.0
 	modernc.org/sqlite v1.63.0
 )
 
@@ -19,5 +19,3 @@ require (
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.12.1 // indirect
 )
-
-replace github.com/dxrlabs/chassis/broker => ../broker

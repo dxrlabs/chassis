@@ -41,6 +41,11 @@ type SQLStore struct {
 	dialect Dialect
 }
 
+var (
+	_ Store         = (*SQLStore)(nil)
+	_ InboxReleaser = (*SQLStore)(nil)
+)
+
 // NewSQLStore wraps db for the given dialect. Apply schema migrations before use.
 func NewSQLStore(db *sql.DB, dialect Dialect) (*SQLStore, error) {
 	if db == nil {
@@ -288,6 +293,25 @@ func (s *SQLStore) MarkPublished(ctx context.Context, id int64) error {
 }
 
 func (s *SQLStore) TryClaimInbox(ctx context.Context, messageID string) (bool, error) {
+	return s.claimInbox(ctx, s.db, messageID)
+}
+
+// ReleaseInbox deletes a claim. Releasing an unclaimed id is not an error.
+func (s *SQLStore) ReleaseInbox(ctx context.Context, messageID string) error {
+	q := `DELETE FROM chassis_inbox WHERE message_id = ?`
+	if s.dialect == DialectPostgres {
+		q = `DELETE FROM chassis_inbox WHERE message_id = $1`
+	}
+	_, err := s.db.ExecContext(ctx, q, messageID)
+	return err
+}
+
+// execer is satisfied by *sql.DB and *sql.Tx.
+type execer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+func (s *SQLStore) claimInbox(ctx context.Context, db execer, messageID string) (bool, error) {
 	var q string
 	switch s.dialect {
 	case DialectPostgres:
@@ -297,7 +321,7 @@ func (s *SQLStore) TryClaimInbox(ctx context.Context, messageID string) (bool, e
 	default:
 		q = `INSERT OR IGNORE INTO chassis_inbox (message_id) VALUES (?)`
 	}
-	res, err := s.db.ExecContext(ctx, q, messageID)
+	res, err := db.ExecContext(ctx, q, messageID)
 	if err != nil {
 		if isDuplicate(err) {
 			return false, nil

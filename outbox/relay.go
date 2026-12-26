@@ -19,7 +19,7 @@ const (
 
 // Relay polls the outbox and publishes via broker.Publisher.
 // Multiple relays are safe when the Store uses lease + SKIP LOCKED (or SQLite IMMEDIATE).
-// Delivery is at-least-once: consumers should use InboxHandler.
+// Delivery is at-least-once: consumers should use InboxTxHandler or InboxHandler.
 type Relay struct {
 	store     Store
 	pub       broker.Publisher

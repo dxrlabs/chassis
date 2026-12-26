@@ -5,6 +5,7 @@ package spanner
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -27,6 +28,7 @@ const (
 	defaultBatchSize    = 100
 	defaultLease        = 30 * time.Second
 	defaultStopTimeout  = 15 * time.Second
+	releaseTimeout      = 5 * time.Second
 )
 
 // Record is a durable Spanner outbox event awaiting publish.
@@ -45,6 +47,12 @@ type Store interface {
 	ClaimPending(ctx context.Context, limit int, lease time.Duration) ([]Record, error)
 	MarkPublished(ctx context.Context, partitionKey, outboxID string) error
 	TryClaimInbox(ctx context.Context, messageID string) (claimed bool, err error)
+}
+
+// InboxReleaser gives up a claim so that a redelivered message is handled again.
+// It is separate from Store so that existing Store implementations still compile.
+type InboxReleaser interface {
+	ReleaseInbox(ctx context.Context, messageID string) error
 }
 
 // StoreOption customizes SpannerStore table and column names.
@@ -75,7 +83,10 @@ type SpannerStore struct {
 	partitionCol string
 }
 
-var _ Store = (*SpannerStore)(nil)
+var (
+	_ Store         = (*SpannerStore)(nil)
+	_ InboxReleaser = (*SpannerStore)(nil)
+)
 
 // NewStore builds a SpannerStore using client. Apply the schema migrations before use.
 func NewStore(client *gspanner.Client, opts ...StoreOption) (*SpannerStore, error) {
@@ -285,13 +296,7 @@ func (s *SpannerStore) TryClaimInbox(ctx context.Context, messageID string) (boo
 	if messageID == "" {
 		return false, fmt.Errorf("outbox/spanner: messageID is required")
 	}
-	_, err := s.client.Apply(ctx, []*gspanner.Mutation{
-		gspanner.Insert(
-			s.inboxTable,
-			[]string{"message_id", "received_at"},
-			[]any{messageID, gspanner.CommitTimestamp},
-		),
-	})
+	_, err := s.client.Apply(ctx, []*gspanner.Mutation{s.inboxInsert(messageID)})
 	if err != nil {
 		if status.Code(err) == codes.AlreadyExists {
 			return false, nil
@@ -299,6 +304,25 @@ func (s *SpannerStore) TryClaimInbox(ctx context.Context, messageID string) (boo
 		return false, fmt.Errorf("outbox/spanner: claim inbox %s: %w", messageID, err)
 	}
 	return true, nil
+}
+
+func (s *SpannerStore) inboxInsert(messageID string) *gspanner.Mutation {
+	return gspanner.Insert(
+		s.inboxTable,
+		[]string{"message_id", "received_at"},
+		[]any{messageID, gspanner.CommitTimestamp},
+	)
+}
+
+// ReleaseInbox deletes a claim. Releasing an unclaimed id is not an error.
+func (s *SpannerStore) ReleaseInbox(ctx context.Context, messageID string) error {
+	_, err := s.client.Apply(ctx, []*gspanner.Mutation{
+		gspanner.Delete(s.inboxTable, gspanner.Key{messageID}),
+	})
+	if err != nil {
+		return fmt.Errorf("outbox/spanner: release inbox %s: %w", messageID, err)
+	}
+	return nil
 }
 
 // Relay polls a Spanner outbox Store and publishes via broker.Publisher.
@@ -447,9 +471,47 @@ func (r *Relay) publishRecord(ctx context.Context, m Record) error {
 	})
 }
 
-// InboxHandler wraps handler with Spanner-backed idempotent inbox claiming.
-func InboxHandler(store Store, messageID func(subject string, payload []byte) string, handler broker.Handler) broker.Handler {
+// TxHandler processes a message inside the transaction that records it as handled.
+type TxHandler func(ctx context.Context, tx *gspanner.ReadWriteTransaction, subject string, payload []byte) error
+
+// InboxTxHandler records the message and runs handler in one transaction, so
+// the message counts as handled only if the handler's writes through tx commit.
+// Prefer it over InboxHandler when the handler writes to the same database.
+// Spanner reruns the handler when it aborts the transaction, so effects outside
+// tx may happen more than once.
+func InboxTxHandler(store *SpannerStore, messageID func(subject string, payload []byte) string, handler TxHandler) broker.Handler {
 	return func(ctx context.Context, subject string, payload []byte) error {
+		id := messageID(subject, payload)
+		if id == "" {
+			return fmt.Errorf("outbox/spanner: messageID is required")
+		}
+		_, err := store.client.ReadWriteTransaction(ctx, func(ctx context.Context, tx *gspanner.ReadWriteTransaction) error {
+			_, err := tx.ReadRow(ctx, store.inboxTable, gspanner.Key{id}, []string{"message_id"})
+			if err == nil {
+				return nil
+			}
+			if gspanner.ErrCode(err) != codes.NotFound {
+				return fmt.Errorf("outbox/spanner: read inbox %s: %w", id, err)
+			}
+			if err := tx.BufferWrite([]*gspanner.Mutation{store.inboxInsert(id)}); err != nil {
+				return fmt.Errorf("outbox/spanner: claim inbox %s: %w", id, err)
+			}
+			return handler(ctx, tx, subject, payload)
+		})
+		return err
+	}
+}
+
+// InboxHandler wraps handler with Spanner-backed idempotent inbox claiming.
+// messageID must be a stable idempotency key.
+// If the id was already claimed, the handler is skipped and nil is returned.
+//
+// If handler fails or panics, the claim is released so that a redelivery runs
+// it again. This needs a Store that implements InboxReleaser, as SpannerStore does.
+// A process that dies while handler runs cannot release its claim, and that
+// message is then skipped; InboxTxHandler does not have this gap.
+func InboxHandler(store Store, messageID func(subject string, payload []byte) string, handler broker.Handler) broker.Handler {
+	return func(ctx context.Context, subject string, payload []byte) (err error) {
 		id := messageID(subject, payload)
 		claimed, err := store.TryClaimInbox(ctx, id)
 		if err != nil {
@@ -458,8 +520,33 @@ func InboxHandler(store Store, messageID func(subject string, payload []byte) st
 		if !claimed {
 			return nil
 		}
-		return handler(ctx, subject, payload)
+
+		handled := false
+		defer func() {
+			if handled {
+				return
+			}
+			if releaseErr := releaseInbox(ctx, store, id); releaseErr != nil {
+				err = errors.Join(err, releaseErr)
+			}
+		}()
+		if err := handler(ctx, subject, payload); err != nil {
+			return err
+		}
+		handled = true
+		return nil
 	}
+}
+
+// releaseInbox ignores cancellation of ctx, which is often why the handler failed.
+func releaseInbox(ctx context.Context, store Store, messageID string) error {
+	releaser, ok := store.(InboxReleaser)
+	if !ok {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), releaseTimeout)
+	defer cancel()
+	return releaser.ReleaseInbox(ctx, messageID)
 }
 
 func validIdentifier(s string) bool {

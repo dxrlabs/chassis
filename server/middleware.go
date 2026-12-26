@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"log/slog"
 	"net/http"
 	"runtime/debug"
@@ -29,7 +30,10 @@ func (w *wroteTracker) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
 }
 
-// Recoverer recovers from panics and returns JSON 500 when headers have not yet been sent.
+// Recoverer recovers from panics and returns JSON 500 when nothing has been sent.
+// Once a response has started it cannot be corrected, so Recoverer panics with
+// http.ErrAbortHandler: net/http then drops the connection, and the client does
+// not mistake a partial response for a complete one.
 func Recoverer(log *slog.Logger) Middleware {
 	if log == nil {
 		log = slog.Default()
@@ -39,15 +43,19 @@ func Recoverer(log *slog.Logger) Middleware {
 			wt := &wroteTracker{ResponseWriter: w}
 			defer func() {
 				if rec := recover(); rec != nil {
+					if err, ok := rec.(error); ok && errors.Is(err, http.ErrAbortHandler) {
+						panic(rec)
+					}
 					log.ErrorContext(r.Context(), "panic recovered",
 						"panic", rec,
 						"path", r.URL.Path,
 						"method", r.Method,
 						"stack", string(debug.Stack()),
 					)
-					if !wt.wrote {
-						writeJSON(w, http.StatusInternalServerError, map[string]string{"error": http.StatusText(http.StatusInternalServerError)})
+					if wt.wrote {
+						panic(http.ErrAbortHandler)
 					}
+					writeJSON(w, http.StatusInternalServerError, map[string]string{"error": http.StatusText(http.StatusInternalServerError)})
 				}
 			}()
 			next.ServeHTTP(wt, r)

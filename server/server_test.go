@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -151,6 +152,49 @@ func TestRecoverer(t *testing.T) {
 	if !bytes.Contains(rec.body, []byte(`error`)) {
 		t.Fatalf("body = %s", rec.body)
 	}
+}
+
+func TestRecoverer_dropsConnectionAfterPartialResponse(t *testing.T) {
+	t.Parallel()
+	tests := map[string]any{
+		"panic":         "boom",
+		"abort handler": http.ErrAbortHandler,
+	}
+	for name, value := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			log := slog.New(slog.NewTextHandler(io.Discard, nil))
+			ts := httptest.NewServer(server.Recoverer(log)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte("partial"))
+				panic(value)
+			})))
+			defer ts.Close()
+
+			res, err := http.Get(ts.URL)
+			if err != nil {
+				return // The connection was dropped before the headers arrived.
+			}
+			defer func() { _ = res.Body.Close() }()
+			if body, err := io.ReadAll(res.Body); err == nil {
+				t.Fatalf("client read %d %q as a complete response", res.StatusCode, body)
+			}
+		})
+	}
+}
+
+func TestRecoverer_passesOnAbortHandler(t *testing.T) {
+	t.Parallel()
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	h := server.Recoverer(log)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		panic(http.ErrAbortHandler)
+	}))
+	defer func() {
+		if rec := recover(); rec != http.ErrAbortHandler {
+			t.Fatalf("recovered %v, want http.ErrAbortHandler", rec)
+		}
+	}()
+	req, _ := http.NewRequest(http.MethodGet, "/", nil)
+	h.ServeHTTP(newRecorder(), req)
 }
 
 type recorder struct {

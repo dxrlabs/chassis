@@ -67,4 +67,7 @@ go get github.com/dxrlabs/chassis/db/postgres@v1.2.0
 1. Apply `outbox/schema/{postgres,mysql,sqlite}.sql` (or embed in app migrations).
 2. `InsertOutboxTx` in the same DB transaction as business writes.
 3. `outbox.NewRelay(store, bus, log)` publishes pending rows.
-4. Consumers: `outbox.InboxHandler(store, idFn, handler)` for idempotency.
+4. Consumers that write to the same database: `outbox.InboxTxHandler(store, idFn, handler)`. The inbox row and the handler's writes commit together.
+5. Other consumers: `outbox.InboxHandler(store, idFn, handler)`. A failed handler releases its claim, but a process that dies mid-handler does not, and that message is then skipped.
+
+A failed message is handled again only if the broker redelivers it.
